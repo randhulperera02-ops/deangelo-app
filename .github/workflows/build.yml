@@ -21,7 +21,7 @@ jobs:
           android {
             namespace 'com.deangelo'
             compileSdk 35
-            defaultConfig { applicationId 'com.deangelo'; minSdk 26; targetSdk 35; versionCode 35; versionName '35.0' }
+            defaultConfig { applicationId 'com.deangelo'; minSdk 26; targetSdk 35; versionCode 39; versionName '39.0' }
           }
           dependencies {
             implementation 'net.java.dev.jna:jna:5.13.0@aar'
@@ -157,7 +157,7 @@ jobs:
             wm.updateViewLayout(orb, at);
             final WindowManager.LayoutParams orbAt = at;
             final float mid = side > 0 ? near : far;
-            final String[] names = {"TASKS", "LOCK", "CHAT", "CODE"};
+            final String[] names = {"TASKS", "LOCK", "CHAT", "APP"};
             final float[][] dir = new float[4][2];
             for (int i = 0; i < 4; i++) {
               double a = Math.toRadians(-60 + i * 40);
@@ -280,8 +280,7 @@ jobs:
             return false;
           }
           void pick(int n) {
-            if (n == 3) go(new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/randhulperera02-ops/deangelo-app/edit/main/.github/workflows/build.yml")));
-            else go(new Intent(this, Main.class).putExtra("tab", n == 0 ? 1 : n == 1 ? 4 : 2).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK));
+            go(new Intent(this, Main.class).putExtra("tab", n == 0 ? 1 : n == 1 ? 4 : n == 2 ? 2 : 0).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK));
           }
           void record(String line) {
             String all = mem.getString("chatlog", "") + line + "\n";
@@ -342,7 +341,7 @@ jobs:
           final Handler h = new Handler(Looper.getMainLooper());
           final Runnable resume = () -> startWake();
           void startWake() {
-            if (model == null || mic != null || listening) return;
+            if (model == null || mic != null || listening || convo || (!mem.getBoolean("wake", true) && !mem.getBoolean("lock", false) && mem.getInt("enrol", 0) == 0)) return;
             try {
               wakeRec = new Recognizer(model, 16000f);
               if (spk != null) wakeRec.setSpeakerModel(spk);
@@ -361,7 +360,7 @@ jobs:
             if (mic != null) { mic.stop(); mic.shutdown(); mic = null; wakeRec.close(); }
           }
           void heard(String s) {
-            if (mic == null || listening || tts.isSpeaking()) return;
+            if (mic == null || listening || speaking()) return;
             String said = "";
             try { JSONObject j = new JSONObject(s); said = j.optString("partial") + " " + j.optString("text"); } catch (Exception e) {}
             String nick = mem.getString("nick", "");
@@ -374,7 +373,7 @@ jobs:
               if (!mine(v)) return;
             }
             stopWake(); listening = true; orb.invalidate();
-            h.postDelayed(() -> listen(), 100);
+            h.postDelayed(() -> listen(), 350);
           }
             public IBinder onBind(Intent i) { return null; }
             public void onCreate() {
@@ -386,7 +385,9 @@ jobs:
               Notification n = new Notification.Builder(this, "a").setContentTitle("De Angelo is active")
                 .setContentText("Tap for the menu, tap again to talk. Hold to close.").setSmallIcon(android.R.drawable.ic_btn_speak_now).build();
               if (Build.VERSION.SDK_INT >= 30) startForeground(1, n, 128); else startForeground(1, n);
-              tts = new TextToSpeech(this, s -> {});
+              boolean google = true;
+              try { getPackageManager().getPackageInfo("com.google.android.tts", 0); } catch (Exception e) { google = false; }
+              tts = google ? new TextToSpeech(this, s -> {}, "com.google.android.tts") : new TextToSpeech(this, s -> {});
               tts.setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener() {
                 public void onStart(String id) { beatAt = SystemClock.uptimeMillis(); }
                 public void onDone(String id) {}
@@ -403,7 +404,7 @@ jobs:
                 }
                 protected void onDraw(Canvas c) {
                   float m = getWidth() / 2f, t = SystemClock.uptimeMillis() / 2500f;
-                  boolean talking = tts.isSpeaking();
+                  boolean talking = speaking();
                   long now = SystemClock.uptimeMillis(), since = now - beatAt;
                   float word = since < 1200 ? (float) Math.exp(-since / 300f) : .35f + .35f * (float) Math.sin(now / 220.0);
                   env += ((listening ? level : talking ? word : 0) - env) * .2f;
@@ -467,6 +468,7 @@ jobs:
                   else if (e.getAction() == MotionEvent.ACTION_UP && Math.hypot(e.getRawX() - x, e.getRawY() - y) >= 20) mem.edit().putInt("px", lp.x).putInt("py", lp.y).apply();
                   else if (e.getAction() == MotionEvent.ACTION_UP && Math.hypot(e.getRawX() - x, e.getRawY() - y) < 20) {
                     if (e.getEventTime() - down > 700) stopSelf();
+                    else if (convo) { if (speaking()) hush(); else endConvo(); }
                     else if (dots.isEmpty()) showDots(lp);
                     else { hideDots(); if (locked()) say("Voice lock is on. Say Hey De Angelo."); else listen(); }
                   }
@@ -496,15 +498,46 @@ jobs:
               a.write(w, 0, w.length); a.play();
               h.postDelayed(a::release, 600);
             }
-            void listen() {
+            boolean retried;
+            void listen() { retried = false; quiet = 0; convo = !mem.getBoolean("lock", false); h.removeCallbacks(follow); begin(); }
+            boolean convo, thinking; int quiet;
+            final Runnable follow = new Runnable() {
+              public void run() {
+                if (!convo) return;
+                if (thinking || speaking()) h.postDelayed(this, 250);
+                else { retried = false; begin(); }
+              }
+            };
+            void endConvo() { convo = false; h.removeCallbacks(follow); if (ear != null) ear.cancel(); done(); }
+            void hearing(String words) {
+              String w = words.toLowerCase().trim().replaceAll("[.!?]+$", "");
+              record("You: " + words);
+              if (w.matches("(ok |okay |thanks |thank you )?(good ?bye|bye|bye bye|that's all|that is all|go to sleep|stop|stop listening)( de ?angelo)?")) { endConvo(); say("Talk soon."); return; }
+              quiet = 0; listening = false; orb.invalidate();
+              if (w.matches(".*\\b(open|launch|play|youtube|navigate to|call|whatsapp|search)\\b.*")) convo = false;
+              run(w);
+              if (convo) h.postDelayed(follow, 800); else done();
+            }
+            void begin() {
               stopWake();
               clink();
               if (ear != null) ear.destroy();
-              tts.stop();
+              hush();
               ear = SpeechRecognizer.createSpeechRecognizer(this);
               ear.setRecognitionListener(new RecognitionListener() {
-                public void onResults(Bundle b) { done(); ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION); if (r != null && !r.isEmpty()) { record("You: " + r.get(0)); run(r.get(0).toLowerCase()); } }
-                public void onError(int code) { done(); say("I did not catch that."); }
+                public void onResults(Bundle b) { ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION); if (r != null && !r.isEmpty()) hearing(r.get(0)); else endConvo(); }
+                public void onError(int code) {
+                  if ((code == 5 || code == 8 || code == 11) && !retried) { retried = true; listening = true; h.postDelayed(() -> begin(), 700); return; }
+                  if (convo && (code == 6 || code == 7)) { if (++quiet < 2) begin(); else endConvo(); return; }
+                  convo = false;
+                  done();
+                  if (code == 6 || code == 7) say("I did not hear a command.");
+                  else if (code == 1 || code == 2 || code == 4) say("Listening needs a better internet connection. Error " + code + ".");
+                  else if (code == 3) say("Another app may be using the microphone. Error 3.");
+                  else if (code == 9) say("Please allow the microphone for De Angelo and for the Google app. Error 9.");
+                  else if (code == 12 || code == 13) say("English speech is not available on this phone. Error " + code + ".");
+                  else say("Listening failed. Error " + code + ".");
+                }
                 public void onReadyForSpeech(Bundle b) {}
                 public void onBeginningOfSpeech() {}
                 public void onRmsChanged(float f) { level = Math.max(0, Math.min(1, f / 10)); orb.invalidate(); }
@@ -514,12 +547,13 @@ jobs:
                 public void onEvent(int t, Bundle b) {}
               });
               listening = true; orb.invalidate();
-              ear.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM));
+              final SpeechRecognizer now = ear;
+              h.postDelayed(() -> { if (ear == now) now.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM).putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")); }, 300);
             }
             String polish(String s) {
               String[][] lines = {
                 {"Say hey De Angelo.", "Systems online, sir. Say Hey De Angelo when you need me."},
-                {"I did not catch that.", "I'm afraid that one escaped me, sir."},
+                {"I did not hear a command.", "I heard nothing, sir. Tap me when you're ready."},
                 {"I will remember that.", "Committed to memory, sir."},
                 {"Reminder set.", "Reminder set, sir. I shan't let you forget."},
                 {"Forgotten.", "Consider it forgotten, sir."},
@@ -536,25 +570,97 @@ jobs:
                 {"Voice lock on.", "Voice lock engaged, sir."},
                 {"Voice lock off.", "Voice lock disengaged, sir."},
                 {"Stretching my legs.", "Taking a stroll, sir."}};
-              if (!mem.getString("voice", "girl").equals("man")) return s;
+              if (!mem.getString("voice", "girl").equals("man")) {
+                String[][] hers = {
+                  {"Say hey De Angelo.", "Hi! I'm ready. Just say Hey De Angelo!"},
+                  {"I did not hear a command.", "Oops, I didn't hear anything. Tap me and try again!"},
+                  {"I will remember that.", "Ooh, noted! I'll remember."},
+                  {"Reminder set.", "Yay, reminder's set!"},
+                  {"Got it.", "You got it!"},
+                  {"Done.", "All done!"},
+                  {"How about this voice?", "Ooh, how do I sound now?"}};
+                for (String[] l : hers) if (l[0].equals(s)) return l[1];
+                return s;
+              }
               for (String[] l : lines) if (l[0].equals(s)) return l[1];
               if (s.startsWith("Task added: ")) return "On your list, sir: " + s.substring(12) + ".";
               if (s.startsWith("Opening ")) return "Opening " + s.substring(8) + " now, sir.";
               return s;
             }
             void say(String text) {
-              final String s = polish(text);
+              final String s = polish(text).replaceAll("(?i),\\s*sir\\b", "");
               Toast.makeText(this, s, Toast.LENGTH_LONG).show();
               record("De Angelo: " + s);
               String voice = mem.getString("voice", "girl");
-              tts.setPitch((voice.equals("man") ? 0.95f : 1.12f) * mem.getFloat("pitch", 1f));
-              tts.setSpeechRate((voice.equals("man") ? 1.0f : 1.07f) * mem.getFloat("rate", 1f));
+              tts.setPitch((voice.equals("man") ? 0.97f : 1.03f) * mem.getFloat("pitch", 1f));
+              tts.setSpeechRate((voice.equals("man") ? 0.96f : 1.05f) * mem.getFloat("rate", 1f));
+              tts.setLanguage(voice.equals("man") ? Locale.UK : Locale.US);
               String name = mem.getString("v_" + voice, voice.equals("man") ? "en-gb-x-rjs-network" : "en-us-x-tpf-network");
               if (tts.getVoices() != null) for (Voice v : tts.getVoices()) if (v.getName().equals(name)) tts.setVoice(v);
-              tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "a");
+              natural(s);
+              if (mic == null && !listening) h.postDelayed(resume, 500);
               if (orb != null) orb.invalidate();
             }
+
+          volatile int turn; boolean fetching; android.media.MediaPlayer player; long restUntil;
+          boolean speaking() { return fetching || player != null || tts.isSpeaking(); }
+          void hush() {
+            turn++; fetching = false; tts.stop();
+            if (player != null) { player.release(); player = null; }
+          }
+          String[] cast(boolean man) { return man ? new String[]{"Charon", "Puck", "Orus", "Fenrir"} : new String[]{"Aoede", "Kore", "Leda", "Zephyr"}; }
+          void phone(String s) { tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "a"); }
+          void natural(String s) {
+            hush();
+            String key = mem.getString("key", "");
+            if (key.isEmpty() || !mem.getBoolean("natural", false) || s.length() > 700 || System.currentTimeMillis() < restUntil) { phone(s); return; }
+            boolean man = mem.getString("voice", "girl").equals("man");
+            String who = cast(man)[mem.getInt(man ? "g_man" : "g_girl", 0) % 4];
+            String style = man ? "Relaxed everyday conversation, warm and calm, British accent" : "Cheerful, natural everyday conversation, American accent";
+            final int mine = turn;
+            fetching = true;
+            new Thread(() -> {
+              byte[] sound = null;
+              try {
+                HttpURLConnection c = (HttpURLConnection) new URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-lite-tts:generateContent").openConnection();
+                c.setRequestProperty("x-goog-api-key", key);
+                c.setRequestProperty("Content-Type", "application/json");
+                c.setDoOutput(true); c.setConnectTimeout(8000); c.setReadTimeout(20000);
+                JSONObject part = new JSONObject().put("text", s).put("speech_metadata", new JSONObject().put("style", style));
+                JSONObject config = new JSONObject().put("responseModalities", new JSONArray().put("AUDIO"))
+                  .put("speechConfig", new JSONObject().put("voiceConfig", new JSONObject().put("prebuiltVoiceConfig", new JSONObject().put("voiceName", who))));
+                JSONObject body = new JSONObject().put("contents", new JSONArray().put(new JSONObject().put("parts", new JSONArray().put(part)))).put("generationConfig", config);
+                c.getOutputStream().write(body.toString().getBytes("UTF-8"));
+                if (c.getResponseCode() == 429) restUntil = System.currentTimeMillis() + 60000;
+                String raw = new Scanner(c.getInputStream(), "UTF-8").useDelimiter("\\A").next();
+                String data = new JSONObject(raw).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts").getJSONObject(0).getJSONObject("inlineData").getString("data");
+                sound = android.util.Base64.decode(data, android.util.Base64.DEFAULT);
+              } catch (Exception e) {}
+              final byte[] got = sound;
+              h.post(() -> {
+                if (mine != turn) return;
+                fetching = false;
+                if (got == null) { phone(s); return; }
+                try {
+                  java.io.File f = new java.io.File(getCacheDir(), "say.wav");
+                  try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) { out.write(got); }
+                  player = new android.media.MediaPlayer();
+                  player.setDataSource(f.getPath());
+                  player.setOnCompletionListener(p -> { if (player == p) player = null; p.release(); });
+                  player.prepare();
+                  player.start();
+                  beatAt = SystemClock.uptimeMillis();
+                } catch (Exception e) { hush(); phone(s); }
+              });
+            }).start();
+          }
             void nextVoice() {
+
+          if (mem.getBoolean("natural", false)) {
+            String slot = mem.getString("voice", "girl").equals("man") ? "g_man" : "g_girl";
+            mem.edit().putInt(slot, (mem.getInt(slot, 0) + 1) % 4).apply();
+            say("How about this voice?"); return;
+          }
               List<String> names = new ArrayList<>();
               if (tts.getVoices() != null) for (Voice v : tts.getVoices()) if (v.getLocale().getLanguage().equals("en")) names.add(v.getName());
               if (names.isEmpty()) { say("I found no other voices."); return; }
@@ -569,16 +675,18 @@ jobs:
               chat.add("User: " + q);
               while (chat.size() > 16) chat.remove(0);
               String prompt = "Facts about the user:" + mem.getString("facts", "") + "\nOpen tasks:" + Tasks.summary(this) + "\nToday: " + Tasks.day(0) + " " + java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(new Date()) + "\nConversation:\n" + String.join("\n", chat) + "\nDe Angelo:";
+              thinking = true;
               new Thread(() -> {
                 String answer = "I could not reach my brain. Check the internet, key or daily limit.";
-                for (String[] pass : new String[][]{{"gemini-3.8-flash", "search"}, {"gemini-3.8-flash", ""}, {"gemini-3.5-flash-lite", ""}}) {
+                for (String[] pass : new String[][]{{"gemini-3.5-flash-lite", "search"}, {"gemini-3.5-flash-lite", ""}, {"gemini-3.8-flash", ""}}) {
+                  HttpURLConnection c = null;
                   try {
                     String model = pass[0];
-                    HttpURLConnection c = (HttpURLConnection) new URL("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent").openConnection();
+                    c = (HttpURLConnection) new URL("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent").openConnection();
                     c.setRequestProperty("x-goog-api-key", key);
                     c.setRequestProperty("Content-Type", "application/json");
                     c.setDoOutput(true); c.setConnectTimeout(15000); c.setReadTimeout(60000);
-                    JSONObject sys = new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text", (mem.getString("voice", "girl").equals("man") ? "You are De Angelo, a British man in his forties serving as the user's personal AI. Be calm, unflappable and precise, with dry understated wit. Address the user as sir. Sound quietly confident, never stiff or flowery. " : "You are De Angelo, a friendly adult woman assistant. Be playful, upbeat and happy, with lively phrasing, never flirtatious or romantic. ") + "You are a highly capable expert assistant: reason carefully, give accurate and specific answers, check the web for anything current, and say plainly when you are not sure. Keep answers to a few spoken sentences unless the user asks for detail. No markdown. Adapt to the user's tastes and way of speaking. If the user asks you to change your look or voice, reply only with DO: and one of: orange theme, cyberpunk theme, green theme, blue theme, bigger circle, smaller circle, move left, move right, move top, move bottom, move middle, move top left, move top right, move bottom left, move bottom right, talk faster, talk slower, higher voice, deeper voice, sounds on, sounds off, jarvis mode, kid mode, next voice, reset yourself. The user's nickname for you, which you answer to: " + mem.getString("nick", "none") + ". The user's rules for how you talk:" + mem.getString("rules", "") + " Recent things the user said, so you can pick up their casual way of talking: " + mem.getString("style", "") + " Whatever the rules or examples say, never be flirtatious, romantic or sexual.")));
+                    JSONObject sys = new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text", (mem.getString("voice", "girl").equals("man") ? "You are De Angelo, a British man in his forties serving as the user's personal AI. Be calm, unflappable and precise, with dry understated wit. Never call the user sir or any other title. Talk the way a real person talks, with contractions. Sound quietly confident, never stiff or flowery. " : "You are De Angelo, a friendly adult woman assistant. Be playful, upbeat and happy, with lively phrasing, never flirtatious or romantic. ") + "You are a highly capable expert assistant: reason carefully, give accurate and specific answers, check the web for anything current, and say plainly when you are not sure. Keep answers to a few spoken sentences unless the user asks for detail. No markdown. Adapt to the user's tastes and way of speaking. If the user wants something done on the phone, reply with one line only: DO: then one command. Commands: open <app name>, add task <text>, finish task <text>, remind me to <text> in <number> minutes, call me in <number> minutes, timer <number> minutes, torch on, torch off, play <song>, pause, next song, youtube <words>, navigate to <place>, search <words>. Never say you did something unless you replied with DO. If no command fits, say you cannot do that yet. For your look or voice use DO: with one of: orange theme, cyberpunk theme, green theme, blue theme, bigger circle, smaller circle, move left, move right, move top, move bottom, move middle, move top left, move top right, move bottom left, move bottom right, talk faster, talk slower, higher voice, deeper voice, sounds on, sounds off, jarvis mode, kid mode, next voice, reset yourself. The user's nickname for you, which you answer to: " + mem.getString("nick", "none") + ". The user's rules for how you talk:" + mem.getString("rules", "") + " Recent things the user said, so you can pick up their casual way of talking: " + mem.getString("style", "") + " Whatever the rules or examples say, never be flirtatious, romantic or sexual.")));
                     JSONObject body = new JSONObject().put("systemInstruction", sys).put("contents", new JSONArray().put(new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text", prompt)))));
                     if (pass[1].equals("search")) body.put("tools", new JSONArray().put(new JSONObject().put("google_search", new JSONObject())));
                     c.getOutputStream().write(body.toString().getBytes("UTF-8"));
@@ -588,14 +696,22 @@ jobs:
                     for (int i = 0; i < parts.length(); i++) out.append(parts.getJSONObject(i).optString("text"));
                     answer = out.toString();
                     break;
-                  } catch (Exception e) {}
+                  } catch (Exception e) {
+                    int status = 0;
+                    try { if (c != null) status = c.getResponseCode(); } catch (Exception none) {}
+                    if (status == 400 || status == 401 || status == 403) answer = "Google rejected the request. Check the API key in Setup. Error " + status + ".";
+                    else if (status == 429) answer = "The free Gemini limit is used up for now.";
+                    else if (status > 0) answer = "Google returned error " + status + ".";
+                    else answer = "I cannot reach the internet.";
+                  }
                 }
                 final String done = answer;
                 h.post(() -> {
+                  thinking = false;
                   String cmd = done.trim().toLowerCase();
                   if (cmd.startsWith("do:")) {
-                    cmd = cmd.substring(3).trim().replaceAll("[.!]+$", "");
-                    if (cmd.matches("(orange|cyberpunk|green|blue) theme|(bigger|smaller) circle|move (top |bottom )?(left|right|top|bottom|middle)|talk (faster|slower)|(higher|deeper) voice|sounds (on|off)|jarvis mode|kid mode|next voice|reset yourself")) run(cmd);
+                    cmd = cmd.substring(3).trim().split("\n")[0].replaceAll("[.!]+$", "");
+                    if (cmd.matches("(orange|cyberpunk|green|blue) theme|(bigger|smaller) circle|move (top |bottom )?(left|right|top|bottom|middle)|talk (faster|slower)|(higher|deeper) voice|sounds (on|off)|jarvis mode|kid mode|next voice|reset yourself|(open|add task|finish task|play|youtube|navigate to|search) .+|remind me to .+ in \\d+ (minute|hour)s?|call me in \\d+ (minute|hour)s?|timer \\d+ (second|minute)s?|torch (on|off)|pause|next song")) { if (cmd.matches("(open|play|youtube|navigate to|search) .+")) convo = false; run(cmd); }
                     else say("I cannot change that yet.");
                     return;
                   }
@@ -752,7 +868,7 @@ jobs:
             say(why);
             h.postDelayed(new Runnable() {
               public void run() {
-                if (tts.isSpeaking()) h.postDelayed(this, 500);
+                if (speaking()) h.postDelayed(this, 500);
                 else if (!locked()) listen();
               }
             }, 1500);
@@ -769,8 +885,9 @@ jobs:
             }
           }
             void run(String q) {
+              q = q.toLowerCase().trim().replaceAll("^(hey |ok |okay )?de ?angelo[, ]*", "").replaceAll("^(can|could|will|would) you ", "").replaceAll("^(i want|i need|i would like|i'd like) you to ", "").replaceAll("^please ", "").replaceAll("( for me)?( please)?[.!?]*$", "");
               if (calling(q)) return;
-              if (q.equals("stop")) { h.removeCallbacks(roam); tts.stop(); return; }
+              if (q.equals("stop")) { h.removeCallbacks(roam); hush(); if (convo) endConvo(); return; }
               if (q.matches("(voice lock off|turn off (the )?voice lock)")) { mem.edit().putBoolean("lock", false).apply(); say("Voice lock off."); return; }
               if (q.matches("(voice lock on|turn on (the )?voice lock)")) {
                 if (mem.getString("voiceprint", "").isEmpty()) say("Teach me your voice in the app first.");
@@ -848,17 +965,23 @@ jobs:
             AudioManager am = getSystemService(AudioManager.class);
             am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, key));
             am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, key));
-              } else if (q.startsWith("open ")) {
-                String name = q.substring(5);
-                for (ResolveInfo r : getPackageManager().queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0))
-                  if (r.loadLabel(getPackageManager()).toString().equalsIgnoreCase(name)) { say("Opening " + name); go(getPackageManager().getLaunchIntentForPackage(r.activityInfo.packageName)); return; }
-                say("I cannot find " + name);
+              } else if (q.startsWith("open ") || q.startsWith("launch ")) {
+                String name = q.substring(q.indexOf(' ') + 1).replaceAll("^(the |my )", "").replaceAll(" app$", "");
+                String want = name.replace(" ", "");
+                ResolveInfo found = null;
+                for (ResolveInfo r : getPackageManager().queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)) {
+                  String label = r.loadLabel(getPackageManager()).toString().toLowerCase().replace(" ", "");
+                  if (label.equals(want)) { found = r; break; }
+                  if (found == null && want.length() > 2 && label.contains(want)) found = r;
+                }
+                if (found == null) say("I cannot find " + name);
+                else { say("Opening " + name); go(getPackageManager().getLaunchIntentForPackage(found.activityInfo.packageName)); }
               } else if (q.startsWith("search ")) go(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q.substring(7)))));
               else if (q.matches(".*(what time|the time).*")) say("It is " + java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(new Date()));
               else if (q.matches(".*(the date|today's date|what day is it).*")) say("Today is " + java.text.DateFormat.getDateInstance(java.text.DateFormat.FULL).format(new Date()));
               else { learn(q); ask(q); }
             }
-            public void onDestroy() { me = null; hideDots(); stopWake(); h.removeCallbacksAndMessages(null); if (ear != null) ear.destroy(); tts.shutdown(); wm.removeView(orb); super.onDestroy(); }
+            public void onDestroy() { me = null; hideDots(); stopWake(); h.removeCallbacksAndMessages(null); if (ear != null) ear.destroy(); hush(); tts.shutdown(); wm.removeView(orb); super.onDestroy(); }
           }
           EOF
       - name: Add the wake word model
@@ -1298,194 +1421,4 @@ jobs:
               TextView next = text(home, "NEXT UP", 12, GOLDT, false, 800); next.setPadding(0, dp(6), 0, dp(10)); next.setLetterSpacing(.08f);
               for (int i = 0; i < Math.min(3, open.size()); i++) taskCard(home, open.get(i));
               if (open.isEmpty()) text(home, man() ? "Your slate is clean, sir." : "No open tasks.", 14, SOFT, false, 500);
-              else button(home, "All tasks ›", 0, GOLDT, () -> show(1));
-            }
-            void tasksPage(LinearLayout page) {
-              text(page, "Tasks", 22, INK, false, 800).setPadding(0, 0, 0, dp(10));
-              LinearLayout chips = row(page); chips.setPadding(0, 0, 0, dp(12));
-              String[] f = {"All", "Today", "Overdue", "High"}; TextView[] chip = new TextView[4];
-              for (int i = 0; i < 4; i++) {
-                final int n = i;
-                chip[i] = text(chips, f[i], 14, f[i].equals(filter) ? GOLD : INK, false, 700);
-                chip[i].setBackground(box(f[i].equals(filter) ? INK : WHITE, LINE, 20)); chip[i].setPadding(dp(16), dp(9), dp(16), dp(9));
-                LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2); p.setMargins(0, 0, dp(8), 0); chip[i].setLayoutParams(p);
-                chip[i].setOnClickListener(v -> {
-                  filter = f[n];
-                  for (int j = 0; j < 4; j++) { chip[j].setTextColor(j == n ? GOLD : INK); chip[j].setBackground(box(j == n ? INK : WHITE, LINE, 20)); }
-                  refresh();
-                });
-              }
-              count = text(page, "", 13, SOFT, false, 500); count.setPadding(0, 0, 0, dp(10));
-              list = column(page);
-              LinearLayout nt = card(page, "New task", false);
-              EditText title = field(nt, "What needs doing?", 1);
-              EditText cat = field(nt, "Category (optional)", 1);
-              picked = "";
-              TextView[] when = new TextView[1];
-              when[0] = button(nt, "Due date: none", 0, INK, () -> {
-                Calendar k = Calendar.getInstance();
-                new android.app.DatePickerDialog(this, (v, y, mo, d) -> { k.set(y, mo, d); picked = Tasks.date(k); when[0].setText("Due date: " + picked); },
-                  k.get(Calendar.YEAR), k.get(Calendar.MONTH), k.get(Calendar.DAY_OF_MONTH)).show();
-              });
-              CheckBox high = new CheckBox(this); high.setText("High priority"); high.setTextColor(INK); high.setButtonTintList(android.content.res.ColorStateList.valueOf(GOLD)); nt.addView(high);
-              button(nt, "Add task", INK, LIGHT, () -> {
-                String s = title.getText().toString().trim();
-                if (s.isEmpty()) { title.setError("Type a task"); return; }
-                Tasks.add(this, s.toLowerCase(), cat.getText().toString().trim(), picked, high.isChecked());
-                title.setText(""); cat.setText(""); high.setChecked(false); picked = ""; when[0].setText("Due date: none"); refresh();
-              });
-              LinearLayout rem = card(page, "Reminder", false);
-              EditText what = field(rem, "Remind me to...", 1);
-              EditText mins = field(rem, "In how many minutes?", 2);
-              button(rem, "Set reminder", INK, LIGHT, () -> {
-                try { Remind.set(this, what.getText().toString(), Integer.parseInt(mins.getText().toString())); what.setText(""); mins.setText(""); Toast.makeText(this, "Reminder set", Toast.LENGTH_SHORT).show(); }
-                catch (NumberFormatException e) { mins.setError("Enter a number"); }
-              });
-            }
-            void bubbles() {
-              if (talk == null) return;
-              talk.removeAllViews();
-              text(talk, "Chat", 22, INK, false, 800).setPadding(0, 0, 0, dp(12));
-              TextView last = null;
-              for (String line : mem().getString("chatlog", "").split("\n")) {
-                boolean you = line.startsWith("You: "), him = line.startsWith("De Angelo: ");
-                if (!you && !him) { if (last != null && !line.isEmpty()) last.append("\n" + line); continue; }
-                last = text(talk, line.substring(you ? 5 : 11), 15, you ? INK : 0xFFFBFAF6, false, 500);
-                last.setBackground(box(you ? CARD : INK, you ? LINE : 0, 18)); last.setPadding(dp(14), dp(10), dp(14), dp(10));
-                last.setMaxWidth(dp(290));
-                LinearLayout.LayoutParams p = lp(-2, -2, 8); p.gravity = you ? Gravity.END : Gravity.START; last.setLayoutParams(p);
-              }
-              if (current == 2) scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
-            }
-            void picturesPage(LinearLayout page) {
-              text(page, "Pictures", 22, INK, false, 800).setPadding(0, 0, 0, dp(12));
-              LinearLayout art = card(page, "Your picture", false);
-              pic = new ImageView(this); pic.setAdjustViewBounds(true); art.addView(pic, lp(-1, -2, 10));
-              if (photo != null) pic.setImageBitmap(photo);
-              button(art, "Choose a picture", INK, LIGHT, () -> startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), 7));
-              button(art, "Rotate", 0, INK, this::rotate);
-              button(art, "Black and white", 0, INK, () -> tint(0, 1));
-              button(art, "Brighter", 0, INK, () -> tint(1, 1.15f));
-              button(art, "Darker", 0, INK, () -> tint(1, .85f));
-              button(art, "Save", GOLD, WHITE, this::save);
-            }
-            void setupPage(LinearLayout page) {
-              text(page, "Setup", 22, INK, false, 800).setPadding(0, 0, 0, dp(12));
-              LinearLayout wake = card(page, "Assistant", false);
-              EditText key = field(wake, "Gemini API key (only needed once)", 129);
-              button(wake, "Start De Angelo", GOLD, WHITE, () -> {
-                String k = key.getText().toString().trim();
-                if (!k.isEmpty()) mem().edit().putString("key", k).apply();
-                start();
-              });
-              LinearLayout size = card(page, "Circle size", false);
-              SeekBar bar = new SeekBar(this); bar.setMax(540);
-              bar.setProgress(mem().getInt("sizepx", (int) (160 * getResources().getDisplayMetrics().density)) - 160);
-              size.addView(bar, lp(-1, -2, 0));
-              bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                public void onProgressChanged(SeekBar s, int v, boolean user) {
-                  if (!user) return;
-                  mem().edit().putInt("sizepx", v + 160).apply();
-                  if (Halo.me != null) Halo.me.resize(v + 160);
-                }
-                public void onStartTrackingTouch(SeekBar s) {}
-                public void onStopTrackingTouch(SeekBar s) {}
-              });
-              LinearLayout calls = card(page, "Calls", false);
-              Switch ringer = new Switch(this); ringer.setText("Call me when something needs me"); ringer.setTextColor(INK); ringer.setChecked(mem().getBoolean("calls", false)); calls.addView(ringer);
-              ringer.setOnCheckedChangeListener((v, checked) -> mem().edit().putBoolean("calls", checked).apply());
-              button(calls, "Test a call", 0, INK, () -> Call.ring(this, "This is a test call."));
-              if (android.os.Build.VERSION.SDK_INT >= 34 && !getSystemService(android.app.NotificationManager.class).canUseFullScreenIntent())
-                button(calls, "Allow calls on the lock screen", 0, INK, () -> startActivity(new Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT", Uri.parse("package:" + getPackageName()))));
-              LinearLayout who = card(page, "Voice", false);
-              for (String v : new String[]{"man", "girl"}) {
-                boolean on = mem().getString("voice", "girl").equals(v);
-                button(who, v.equals("man") ? "British male" : "American female", on ? INK : 0, on ? LIGHT : INK, () -> {
-                  mem().edit().putString("voice", v).remove("theme").apply(); current = 4; build();
-                });
-              }
-              LinearLayout lock = card(page, "Voice lock", true);
-              button(lock, "Teach my voice", GOLD, WHITE, () -> {
-                if (Halo.me == null) Toast.makeText(this, "Start De Angelo first", Toast.LENGTH_LONG).show();
-                else if (mem().getBoolean("lock", false)) Toast.makeText(this, "Switch the lock off first", Toast.LENGTH_LONG).show();
-                else { mem().edit().remove("enrolsum").putInt("enrol", 5).apply(); Halo.me.say("Say hey De Angelo five times, pausing after each."); }
-              });
-              Switch on = new Switch(this); on.setText("Only answer my voice"); on.setTextColor(WHITE); on.setChecked(mem().getBoolean("lock", false)); lock.addView(on);
-              on.setOnCheckedChangeListener((v, checked) -> {
-                if (checked && mem().getString("voiceprint", "").isEmpty()) { on.setChecked(false); Toast.makeText(this, "Teach your voice first", Toast.LENGTH_LONG).show(); }
-                else mem().edit().putBoolean("lock", checked).apply();
-              });
-              LinearLayout code = card(page, "Source code", false);
-              button(code, "Edit code on GitHub", 0, INK, () -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/randhulperera02-ops/deangelo-app/edit/main/.github/workflows/build.yml"))));
-              LinearLayout auto = card(page, "Skills and schedules", false);
-              String skills = Halo.me == null ? "" : Halo.me.skillList(), jobs = Halo.me == null ? "" : Halo.me.jobList();
-              text(auto, Halo.me == null ? "Start De Angelo to see these." : (skills + "\n" + jobs).trim().isEmpty() ? "Say: create skill work mode to open whatsapp then torch off\nSay: every day at 7 am brief me" : (skills + "\n" + jobs).trim(), 13, SOFT, false, 500);
-              LinearLayout log = card(page, "Activity log", false);
-              text(log, mem().getString("log", "Nothing yet."), 13, SOFT, false, 500);
-            }
-            protected void onResume() { super.onResume(); mem().registerOnSharedPreferenceChangeListener(watch); refresh(); bubbles(); }
-            protected void onPause() { super.onPause(); mem().unregisterOnSharedPreferenceChangeListener(watch); }
-            protected void onActivityResult(int code, int result, Intent data) {
-              if (code != 7 || result != RESULT_OK || data == null) return;
-              try {
-                BitmapFactory.Options o = new BitmapFactory.Options();
-                o.inJustDecodeBounds = true;
-                BitmapFactory.decodeStream(getContentResolver().openInputStream(data.getData()), null, o);
-                o.inSampleSize = 1;
-                while (Math.max(o.outWidth, o.outHeight) / o.inSampleSize > 1600) o.inSampleSize *= 2;
-                o.inJustDecodeBounds = false;
-                photo = BitmapFactory.decodeStream(getContentResolver().openInputStream(data.getData()), null, o);
-                pic.setImageBitmap(photo);
-              } catch (Exception e) { Toast.makeText(this, "I could not open that picture", Toast.LENGTH_LONG).show(); }
-            }
-            void rotate() {
-              if (photo == null) return;
-              Matrix m = new Matrix(); m.postRotate(90);
-              photo = Bitmap.createBitmap(photo, 0, 0, photo.getWidth(), photo.getHeight(), m, true);
-              pic.setImageBitmap(photo);
-            }
-            void tint(float saturation, float light) {
-              if (photo == null) return;
-              ColorMatrix m = new ColorMatrix(); m.setSaturation(saturation);
-              ColorMatrix b = new ColorMatrix(); b.setScale(light, light, light, 1); m.postConcat(b);
-              Bitmap out = Bitmap.createBitmap(photo.getWidth(), photo.getHeight(), Bitmap.Config.ARGB_8888);
-              Paint paint = new Paint(); paint.setColorFilter(new ColorMatrixColorFilter(m));
-              new Canvas(out).drawBitmap(photo, 0, 0, paint);
-              photo = out; pic.setImageBitmap(photo);
-            }
-            void save() {
-              if (photo == null) return;
-              String note = "Saved to Pictures, DeAngelo";
-              try {
-                if (android.os.Build.VERSION.SDK_INT < 29) note = "Saving needs Android 10 or newer";
-                else {
-                  android.content.ContentValues v = new android.content.ContentValues();
-                  v.put("_display_name", "deangelo-" + System.currentTimeMillis() + ".jpg"); v.put("mime_type", "image/jpeg"); v.put("relative_path", "Pictures/DeAngelo");
-                  Uri to = getContentResolver().insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
-                  try (java.io.OutputStream out = getContentResolver().openOutputStream(to)) { photo.compress(Bitmap.CompressFormat.JPEG, 95, out); }
-                }
-              } catch (Exception e) { note = "I could not save it"; }
-              Toast.makeText(this, note, Toast.LENGTH_LONG).show();
-            }
-          }
-          EOF
-          cat > app/src/main/res/drawable/logo.xml <<'EOF'
-          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-            <path android:fillColor="#061A40" android:pathData="M54,2a52,52 0 1,1 -0.1,0z"/>
-            <path android:strokeColor="#FFFFFF" android:strokeWidth="3" android:pathData="M103.0,54.0A49,49 0 0,1 102.9,56.6M102.3,62.5A49,49 0 0,1 101.7,65.0M100.0,70.8A49,49 0 0,1 99.1,73.1M96.4,78.5A49,49 0 0,1 95.1,80.7M91.5,85.5A49,49 0 0,1 89.8,87.4M85.5,91.5A49,49 0 0,1 83.5,93.1M78.5,96.4A49,49 0 0,1 76.2,97.7M70.8,100.0A49,49 0 0,1 68.3,100.9M62.5,102.3A49,49 0 0,1 60.0,102.6M54.0,103.0A49,49 0 0,1 51.4,102.9M45.5,102.3A49,49 0 0,1 43.0,101.7M37.2,100.0A49,49 0 0,1 34.9,99.1M29.5,96.4A49,49 0 0,1 27.3,95.1M22.5,91.5A49,49 0 0,1 20.6,89.8M16.5,85.5A49,49 0 0,1 14.9,83.5M11.6,78.5A49,49 0 0,1 10.3,76.2M8.0,70.8A49,49 0 0,1 7.1,68.3M5.7,62.5A49,49 0 0,1 5.4,60.0M5.0,54.0A49,49 0 0,1 5.1,51.4M5.7,45.5A49,49 0 0,1 6.3,43.0M8.0,37.2A49,49 0 0,1 8.9,34.9M11.6,29.5A49,49 0 0,1 12.9,27.3M16.5,22.5A49,49 0 0,1 18.2,20.6M22.5,16.5A49,49 0 0,1 24.5,14.9M29.5,11.6A49,49 0 0,1 31.8,10.3M37.2,8.0A49,49 0 0,1 39.7,7.1M45.5,5.7A49,49 0 0,1 48.0,5.4M54.0,5.0A49,49 0 0,1 56.6,5.1M62.5,5.7A49,49 0 0,1 65.0,6.3M70.8,8.0A49,49 0 0,1 73.1,8.9M78.5,11.6A49,49 0 0,1 80.7,12.9M85.5,16.5A49,49 0 0,1 87.4,18.2M91.5,22.5A49,49 0 0,1 93.1,24.5M96.4,29.5A49,49 0 0,1 97.7,31.8M100.0,37.2A49,49 0 0,1 100.9,39.7M102.3,45.5A49,49 0 0,1 102.6,48.0"/>
-            <path android:strokeColor="#2F8CFF" android:strokeWidth="2" android:pathData="M96.0,54.0A42,42 0 0,1 57.7,95.8M33.0,90.4A42,42 0 0,1 15.9,36.3M33.0,17.6A42,42 0 0,1 88.4,29.9"/>
-            <path android:strokeColor="#2F8CFF" android:strokeWidth="7" android:pathData="M79.3,75.2A33,33 0 0,1 37.5,82.6M23.0,65.3A33,33 0 0,1 37.5,25.4M59.7,21.5A33,33 0 0,1 87.0,54.0"/>
-            <path android:strokeColor="#FFFFFF" android:strokeWidth="4" android:pathData="M80.0,54.0A26,26 0 0,1 79.9,56.7M78.7,62.0A26,26 0 0,1 77.8,64.6M75.0,69.3A26,26 0 0,1 73.3,71.4M69.3,75.0A26,26 0 0,1 67.0,76.5M62.0,78.7A26,26 0 0,1 59.4,79.4M54.0,80.0A26,26 0 0,1 51.3,79.9M46.0,78.7A26,26 0 0,1 43.4,77.8M38.7,75.0A26,26 0 0,1 36.6,73.3M33.0,69.3A26,26 0 0,1 31.5,67.0M29.3,62.0A26,26 0 0,1 28.6,59.4M28.0,54.0A26,26 0 0,1 28.1,51.3M29.3,46.0A26,26 0 0,1 30.2,43.4M33.0,38.7A26,26 0 0,1 34.7,36.6M38.7,33.0A26,26 0 0,1 41.0,31.5M46.0,29.3A26,26 0 0,1 48.6,28.6M54.0,28.0A26,26 0 0,1 56.7,28.1M62.0,29.3A26,26 0 0,1 64.6,30.2M69.3,33.0A26,26 0 0,1 71.4,34.7M75.0,38.7A26,26 0 0,1 76.5,41.0M78.7,46.0A26,26 0 0,1 79.4,48.6"/>
-            <path android:strokeColor="#2F8CFF" android:strokeWidth="4" android:pathData="M63.0,38.4A18,18 0 1,1 37.1,47.8"/>
-            <path android:strokeColor="#FFFFFF" android:strokeWidth="2" android:pathData="M64.3,57.8A11,11 0 0,1 45.6,61.1M43.7,50.2A11,11 0 0,1 62.4,46.9"/>
-            <path android:fillColor="#BDF3FF" android:pathData="M54,49a5,5 0 1,1 -0.1,0z"/>
-          </vector>
-          EOF
-      - name: Add the font
-        run: |
-          mkdir -p app/src/main/assets
-          curl -fL -o app/src/main/assets/font.ttf 'https://raw.githubusercontent.com/google/fonts/main/ofl/manrope/Manrope%5Bwght%5D.ttf'
-          curl -fL -o app/src/main/assets/head.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/michroma/Michroma-Regular.ttf
-      - run: gradle assembleDebug
-      - uses: actions/upload-artifact@v5
-        with: { name: DeAngelo, path: app/build/outputs/apk/debug/app-debug.apk }
+              else button(home, "All tasks ›",
